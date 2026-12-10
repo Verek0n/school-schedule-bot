@@ -32,6 +32,7 @@ jobs:
       - name: Run bot
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          STATE_TOKEN: ${{ secrets.STATE_TOKEN }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          API_SECRET: ${{ secrets.API_SECRET }}
         run: |
           python bot.py
