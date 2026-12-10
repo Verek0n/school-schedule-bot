@@ -1,4 +1,4 @@
-import copy
+import base64
 import hashlib
 import json
 import os
@@ -22,12 +22,7 @@ from urllib3.util.retry import Retry
 SOURCE_PAGE_URL = "https://shkola9kirov-r43.gosweb.gosuslugi.ru/svedeniya-ob-obrazovatelnoy-organizatsii/dokumenty/dokumenty-all_982.html"
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-
-# Адрес Cloudflare Worker (например https://school-schedule-bot.xxx.workers.dev)
-# и общий секрет для доступа к его /api/*
-WORKER_URL = os.environ["WORKER_URL"].rstrip("/")
-API_SECRET = os.environ["API_SECRET"]
-API_HEADERS = {"Authorization": f"Bearer {API_SECRET}"}
+STATE_TOKEN = os.environ["STATE_TOKEN"]
 
 # В чат админа отправляем фото для получения file_id, затем удаляем
 ADMIN_CHAT_ID = 1334717692
@@ -54,8 +49,17 @@ DATE_RE = re.compile(r'\d{1,2}\.\d{1,2}\.\d{4}')
 ZAMEN_RE = re.compile(r'замен', re.IGNORECASE)
 PDF_LINK_RE = re.compile(r'href=["\']([^"\']+\.pdf(?:\?[^"\']*)?)["\']', re.IGNORECASE)
 
+STATE_REPO = "Verek0n/school-schedule-state"
 WORK = Path("work")
 WORK.mkdir(exist_ok=True)
+
+STATE_URL = f"https://api.github.com/repos/{STATE_REPO}/contents/state.json"
+
+GH_HEADERS = {
+    "Authorization": f"Bearer {STATE_TOKEN}",
+    "Accept": "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+}
 
 session = requests.Session()
 retries = Retry(total=3, backoff_factor=0.5, status_forcelist=[500, 502, 503, 504])
@@ -170,145 +174,365 @@ def delete_message(chat_id, message_id):
     })
 
 
+# ============================================================
+# KEYBOARD
+# ============================================================
+
+_CLASSES = list(CLASS_TO_SLIDE.keys())
+CLASS_KEYBOARD = {
+    "keyboard": [_CLASSES[i:i + 5] for i in range(0, len(_CLASSES), 5)],
+    "resize_keyboard": True,
+    "one_time_keyboard": True,  # Клавиатура скроется после одного нажатия
+}
+
+
+def class_keyboard():
+    return CLASS_KEYBOARD
+
 REMOVE_KEYBOARD = {"remove_keyboard": True}
 
 
 # ============================================================
-# STATE (хранится в Cloudflare D1, доступ через Worker /api/state)
+# STATE
 # ============================================================
-#
-# В памяти состояние имеет ту же форму, что и раньше в state.json,
-# поэтому остальной код не изменился. При сохранении в Worker
-# отправляются только изменения.
 
 def empty_slide():
     return {"hash": None, "file_id": None}
 
 
-def load_state():
-    response = session.get(f"{WORKER_URL}/api/state", headers=API_HEADERS, timeout=(10, 30))
-    response.raise_for_status()
-    data = response.json()
+def new_user():
+    return {"class": None, "sent": None, "want_schedule": False}
 
-    slides = [empty_slide() for _ in range(SLIDES_COUNT)]
-    for row in data.get("slides", []):
-        num = int(row["num"])
-        if 1 <= num <= SLIDES_COUNT:
-            slides[num - 1] = {"hash": row.get("hash"), "file_id": row.get("file_id")}
 
-    meta = data.get("meta", {})
-    try:
-        last_check = float(meta.get("last_source_check") or 0)
-    except ValueError:
-        last_check = 0
-
-    state = {
-        "last_source_check": last_check,
-        "users": {
-            str(u["id"]): {
-                "class": u.get("class"),
-                "sent": u.get("sent"),
-                "want_schedule": bool(u.get("want_schedule")),
-            }
-            for u in data.get("users", [])
-        },
+def default_state():
+    return {
+        "offset": 0,
+        "last_source_check": 0,
+        "users": {},
         "latest": {
-            "source_date": meta.get("source_date"),
-            "slides": slides,
+            "source_date": None,
+            "slides": [empty_slide() for _ in range(SLIDES_COUNT)],
         },
     }
-    return state, copy.deepcopy(state), data.get("broadcasts", [])
 
 
-def post_state(payload):
-    response = session.post(
-        f"{WORKER_URL}/api/state", headers=API_HEADERS, json=payload, timeout=(10, 30)
-    )
+def load_state():
+    try:
+        response = session.get(STATE_URL, headers=GH_HEADERS, timeout=15)
+
+        if response.status_code == 404:
+            print("state.json ещё не существует.")
+            return default_state(), None
+
+        response.raise_for_status()
+        payload = response.json()
+        content = base64.b64decode(payload["content"]).decode("utf-8")
+        state = json.loads(content)
+
+        state.setdefault("offset", 0)
+
+        # Миграция со старого state.json: раньше ключ назывался last_yandex_check
+        if "last_source_check" not in state:
+            state["last_source_check"] = state.pop("last_yandex_check", 0)
+        else:
+            state.pop("last_yandex_check", None)
+
+        state.setdefault("users", {})
+        state.setdefault("latest", {})
+
+        slides = state["latest"].setdefault("slides", [])
+        while len(slides) < SLIDES_COUNT:
+            slides.append(empty_slide())
+
+        state["latest"].setdefault("source_date", None)
+
+        return state, payload["sha"]
+
+    except Exception as e:
+        print(f"Ошибка загрузки state.json: {e}")
+        raise
+
+
+def save_state(state, sha=None):
+    content = json.dumps(state, ensure_ascii=False, indent=2)
+    encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+
+    data = {
+        "message": "Update state.json",
+        "content": encoded,
+        "branch": "main",
+    }
+    if sha:
+        data["sha"] = sha
+
+    response = session.put(STATE_URL, headers=GH_HEADERS, json=data, timeout=15)
     response.raise_for_status()
-    return response.json()
+    print("state.json сохранён.")
+    return response.json()["content"]["sha"]
 
 
-def save_state(state, original):
-    payload = {
-        "meta": {
-            "last_source_check": state["last_source_check"],
-            "source_date": state["latest"]["source_date"],
+# ============================================================
+# TEXTS
+# ============================================================
+
+WELCOME_MSG = (
+    "Добро пожаловать в бота расписания замен школы №9!\n\n"
+    "Что умеет бот:\n"
+    "• присылает расписание замен для вашего класса;\n"
+    "• сам присылает новое расписание, когда школа публикует его на сайте.\n\n"
+    "Сколько ждать ответа:\n"
+    "• Бот работает не постоянно, а проверяет новые сообщения примерно раз в 5 минут. "
+    "Поэтому ответ приходит не мгновенно, а обычно в течение 5 минут. "
+    "Повторно отправлять команду не нужно — бот увидит её при следующей проверке.\n"
+    f"• Сайт школы бот проверяет с {ACTIVE_HOURS_START}:00 до {ACTIVE_HOURS_END}:00 по Москве. "
+    "Новое расписание обычно приходит в течение 40 минут после того, как школа его опубликует.\n"
+    f"• С {ACTIVE_HOURS_END}:00 до {ACTIVE_HOURS_START}:00 сайт не проверяется, "
+    "но последнее загруженное расписание можно получить в любое время командой /schedule.\n"
+    "• Если бот не отвечает больше 10 минут — напишите @Verek0n\n\n"
+    "Команды:\n"
+    "/schedule — получить расписание\n"
+    "/class — сменить класс\n"
+    "/stop — отписаться от рассылки\n\n"
+)
+
+
+def notify_admin_new_user(message, chat_id, selected_class, state):
+    """Сообщает админу, что новый пользователь впервые выбрал класс.
+    Ошибки глушим: они не должны влиять на обработку сообщения пользователя."""
+    try:
+        sender = message.get("from") or {}
+        name = " ".join(
+            part for part in (sender.get("first_name"), sender.get("last_name")) if part
+        ) or "—"
+        username = f"@{sender['username']}" if sender.get("username") else "нет"
+
+        users = state.get("users", {})
+        total = len(users)
+        with_class = sum(1 for u in users.values() if u.get("class"))
+
+        send_message(
+            ADMIN_CHAT_ID,
+            "Новый пользователь выбрал класс\n\n"
+            f"Класс: {selected_class}\n"
+            f"Имя: {name}\n"
+            f"Username: {username}\n"
+            f"ID: {chat_id}\n\n"
+            f"Всего пользователей: {total} (с классом: {with_class})",
+        )
+    except Exception as e:
+        print(f"Не удалось уведомить админа о новом пользователе {chat_id}: {e}")
+
+
+# ============================================================
+# TELEGRAM UPDATES
+# ============================================================
+
+def get_updates(offset):
+    return telegram(
+        "getUpdates",
+        {
+            "offset": offset,
+            "limit": 100,
+            "timeout": 0,
+            "allowed_updates": json.dumps(["message"]),
         },
-        "slides": [
-            {"num": i + 1, "hash": s.get("hash"), "file_id": s.get("file_id")}
-            for i, s in enumerate(state["latest"]["slides"])
-        ],
-        "user_updates": [],
-        "delete_users": [],
-    }
-
-    for user_key, old in original["users"].items():
-        new = state["users"].get(user_key)
-        if new is None:
-            payload["delete_users"].append(user_key)
-        elif new.get("sent") != old.get("sent") or bool(new.get("want_schedule")) != old.get("want_schedule"):
-            payload["user_updates"].append({
-                "id": user_key,
-                # условие: класс не поменялся, пока работал скрипт
-                "class": old.get("class"),
-                "sent": new.get("sent"),
-                "want_schedule": bool(new.get("want_schedule")),
-            })
-
-    result = post_state(payload)
-    print(f"Состояние сохранено в Cloudflare ({result.get('statements')} операций).")
+    )
 
 
-# ============================================================
-# ADMIN BROADCASTS (/broadcast ставит текст в очередь в Worker)
-# ============================================================
-
-def process_broadcasts(state, broadcasts):
-    if not broadcasts:
-        return False
-
-    # Сначала помечаем рассылки выполненными: лучше не отправить,
-    # чем отправить всем дважды, если запуск упадёт посередине.
-    post_state({"done_broadcasts": [b["id"] for b in broadcasts]})
-
+def process_commands(state):
     changed = False
-    for item in broadcasts:
-        broadcast_text = item["text"]
-        subscribers = list(state.get("users", {}).keys())
-        success_count = 0
-        fail_count = 0
 
-        for sub_id in subscribers:
-            try:
-                send_message(int(sub_id), broadcast_text)
-                success_count += 1
-                time.sleep(0.05)  # небольшая задержка от лимитов спама
-            except requests.HTTPError as e:
-                if e.response is not None and e.response.status_code in (403, 400):
-                    print(f"Удаляем пользователя {sub_id} (заблокировал бота во время рассылки).")
-                    if sub_id in state["users"]:
-                        del state["users"][sub_id]
-                        changed = True
-                    fail_count += 1
-                else:
-                    print(f"Не удалось отправить пользователю {sub_id}: {e}")
-                    fail_count += 1
-            except Exception as e:
-                print(f"Ошибка отправки пользователю {sub_id}: {e}")
-                fail_count += 1
-
+    for _ in range(10):
         try:
-            send_message(
-                int(item["chat_id"]),
-                f"Рассылка завершена.\nУспешно: {success_count}\nОшибок/Удалено: {fail_count}",
-            )
+            updates = get_updates(state["offset"])
         except Exception as e:
-            print(f"Не удалось отправить отчёт о рассылке: {e}")
+            print(f"Ошибка получения обновлений Telegram: {e}")
+            break
+
+        if not updates:
+            break
+
+        for update in updates:
+            state["offset"] = update["update_id"] + 1
+            message = update.get("message")
+            if not message:
+                continue
+
+            chat = message.get("chat", {})
+            chat_id = chat.get("id")
+            if chat.get("type") != "private":
+                continue
+
+            text = (message.get("text") or "").strip()
+            if not text:
+                continue
+
+            user_key = str(chat_id)
+            print(f"Получено сообщение от {chat_id}: {text}")
+
+            try:
+                # АДМИН-РАССЫЛКА: /broadcast <текст> или /объявление <текст>
+                is_admin = (user_key == str(ADMIN_CHAT_ID))
+                if is_admin and (text.startswith("/broadcast ") or text.startswith("/объявление ")):
+                    parts = text.split(maxsplit=1)
+                    if len(parts) > 1:
+                        broadcast_text = parts[1]
+                        subscribers = list(state.get("users", {}).keys())
+                        send_message(chat_id, f"Начинаю рассылку для {len(subscribers)} пользователей...")
+
+                        success_count = 0
+                        fail_count = 0
+
+                        for sub_id in subscribers:
+                            try:
+                                send_message(int(sub_id), broadcast_text)
+                                success_count += 1
+                                time.sleep(0.05)  # небольшая задержка от лимитов спама
+                            except requests.HTTPError as e:
+                                if e.response is not None and e.response.status_code in (403, 400):
+                                    print(f"Удаляем пользователя {sub_id} (заблокировал бота во время рассылки).")
+                                    if sub_id in state["users"]:
+                                        del state["users"][sub_id]
+                                        changed = True
+                                    fail_count += 1
+                                else:
+                                    print(f"Не удалось отправить пользователю {sub_id}: {e}")
+                                    fail_count += 1
+                            except Exception as e:
+                                print(f"Ошибка отправки пользователю {sub_id}: {e}")
+                                fail_count += 1
+
+                        send_message(
+                            chat_id,
+                            f"Рассылка завершена.\nУспешно: {success_count}\nОшибок/Удалено: {fail_count}"
+                        )
+                    else:
+                        send_message(chat_id, "Использование: /broadcast <текст уведомления>")
+                    continue
+
+                # /start
+                if text == "/start":
+                    if user_key not in state["users"]:
+                        state["users"][user_key] = new_user()
+                        changed = True
+
+                    welcome_msg = WELCOME_MSG
+
+                    current_class = state["users"][user_key].get("class")
+                    if current_class:
+                        send_message(
+                            chat_id,
+                            welcome_msg + f"Текущий класс: {current_class}",
+                            class_keyboard(),
+                        )
+                    else:
+                        send_message(
+                            chat_id,
+                            welcome_msg + "Выберите свой класс на клавиатуре ниже:",
+                            class_keyboard(),
+                        )
+                    continue
+
+                # /stop
+                if text == "/stop":
+                    if user_key in state["users"]:
+                        del state["users"][user_key]
+                        changed = True
+
+                    send_message(
+                        chat_id,
+                        "Вы отписались от рассылки расписания.\nЧтобы вернуться, отправьте /start.",
+                        REMOVE_KEYBOARD,
+                    )
+                    continue
+
+                # /class
+                if text == "/class":
+                    send_message(chat_id, "Выберите класс:", class_keyboard())
+                    continue
+
+                # /schedule
+                if text == "/schedule":
+                    if user_key not in state["users"]:
+                        state["users"][user_key] = new_user()
+                        changed = True
+
+                    user = state["users"][user_key]
+                    if not user.get("class"):
+                        send_message(
+                            chat_id,
+                            "Сначала выберите свой класс на клавиатуре:",
+                            class_keyboard(),
+                        )
+                    else:
+                        user["want_schedule"] = True
+                        changed = True
+                    continue
+
+                # /stats
+                if text == "/stats":
+                    if user_key == str(ADMIN_CHAT_ID):
+                        subscribers = state.get("users", {})
+                        total = len(subscribers)
+                        with_class = sum(1 for u in subscribers.values() if u.get("class"))
+                        without_class = total - with_class
+
+                        lines = [
+                            "Статистика бота",
+                            "",
+                            f"Всего пользователей: {total}",
+                            f"С выбранным классом: {with_class}",
+                            f"Без класса: {without_class}",
+                        ]
+                        send_message(chat_id, "\n".join(lines))
+                        continue
+
+                # КНОПКА ВЫБОРА КЛАССА
+                if text in CLASS_TO_SLIDE:
+                    if user_key not in state["users"]:
+                        state["users"][user_key] = new_user()
+
+                    user = state["users"][user_key]
+                    old_class = user.get("class")
+                    user["class"] = text
+                    user["sent"] = None
+                    user["want_schedule"] = True
+                    changed = True
+
+                    print(f"Пользователь {chat_id} выбрал класс {text} (было: {old_class})")
+
+                    # Новый пользователь впервые выбрал класс — сообщаем админу
+                    if old_class is None and not is_admin:
+                        notify_admin_new_user(message, chat_id, text, state)
+                    continue
+
+                # НЕИЗВЕСТНАЯ КОМАНДА
+                send_message(
+                    chat_id,
+                    (
+                        "Это конечно прикольно,но я умею только:\n"
+                        "/schedule - Получить расписание\n"
+                        "/start - Подписаться на расписание\n"
+                        "/stop - Отключить рассылку"
+                    ),
+                    class_keyboard(),
+                )
+
+            except requests.HTTPError as e:
+                # Если пользователь заблокировал бота, удаляем его из БД
+                if e.response is not None and e.response.status_code in (403, 400):
+                    print(f"Пользователь {chat_id} заблокировал бота (403/400). Удаляем из состояния.")
+                    if user_key in state["users"]:
+                        del state["users"][user_key]
+                        changed = True
+                else:
+                    print(f"HTTP ошибка при обработке сообщения от {chat_id}: {e}")
+            except Exception as e:
+                print(f"Ошибка при обработке сообщения от {chat_id}: {e}")
 
     return changed
 
 
-# ============================================================
 # ============================================================
 # PARSE SOURCE PAGE (один запрос → PDF-ссылка + дата расписания)
 # ============================================================
@@ -547,6 +771,56 @@ def send_slide(chat_id, slide_number, slide_path, file_id=None, caption=None, ke
 
 
 # ============================================================
+# FAST USER REQUEST FULFILLMENT (FROM CACHE)
+# ============================================================
+
+def fulfill_user_requests(state):
+    changed = False
+    users = state["users"]
+    slides = state["latest"]["slides"]
+
+    for user_key, user in list(users.items()):
+        if not user.get("want_schedule"):
+            continue
+
+        selected_class = user.get("class")
+        if not selected_class or selected_class not in CLASS_TO_SLIDE:
+            user["want_schedule"] = False
+            changed = True
+            continue
+
+        slide_num = CLASS_TO_SLIDE[selected_class]
+        cached = slides[slide_num - 1]
+        file_id = cached.get("file_id")
+
+        if not file_id:
+            continue
+
+        try:
+            # Отправляем расписание и убираем кнопки клавиатуры
+            send_slide(
+                int(user_key),
+                slide_num,
+                None,
+                file_id=file_id,
+                caption=f"Расписание «{selected_class}»",
+                keyboard=REMOVE_KEYBOARD
+            )
+            user["sent"] = cached.get("hash")
+            user["want_schedule"] = False
+            changed = True
+            print(f"Мгновенно отправлено из кэша для {user_key} ({selected_class})")
+        except requests.HTTPError as e:
+            if getattr(e.response, "status_code", None) in (403, 400):
+                print(f"Удаляем пользователя {user_key}: бот заблокирован.")
+                users.pop(user_key, None)
+                changed = True
+        except Exception as e:
+            print(f"Ошибка мгновенной отправки {user_key}: {e}")
+
+    return changed
+
+
 # ============================================================
 # BROADCAST
 # ============================================================
@@ -631,19 +905,20 @@ def broadcast(state, slides, schedule_changed):
 
 def main():
     print("=" * 60)
-    print("School Schedule Bot (GitHub Actions: сайт школы + рассылки)")
+    print("School Schedule Bot")
     print("=" * 60)
 
-    # Сообщения пользователей обрабатывает Cloudflare Worker (webhook).
-    # Здесь: очередь /broadcast, проверка сайта, рассылка нового расписания.
-    state, original, broadcasts = load_state()
-    state_changed = False
+    state, state_sha = load_state()
 
-    # 1. Рассылки админа из очереди
-    if process_broadcasts(state, broadcasts):
+    # 1. Забираем входящие сообщения
+    print("Получение новых сообщений Telegram...")
+    state_changed = process_commands(state)
+
+    # 2. Быстро отвечаем из имеющегося кэша
+    if fulfill_user_requests(state):
         state_changed = True
 
-    # 2. Решаем, идти ли на сайт за новым расписанием
+    # 3. Решаем, идти ли на сайт за новым расписанием
     now = time.time()
     time_since_last_check = now - state.get("last_source_check", 0)
 
@@ -666,6 +941,7 @@ def main():
     # Проверяем диапазон активных часов (по умолчанию 12:00–22:00 МСК)
     is_active_hours = (ACTIVE_HOURS_START <= msk_now.hour < ACTIVE_HOURS_END)
 
+    # СТРОГИЕ ПРАВИЛА:
     # Скачивание происходит ТОЛЬКО в активные часы И:
     # либо прошло SOURCE_CHECK_INTERVAL секунд, либо слайда вообще нет в кэше.
     should_fetch_source = is_active_hours and (
@@ -677,6 +953,7 @@ def main():
         schedule_changed = False
 
         try:
+            # Парсим страницу: получаем URL и дату расписания (один HTTP-запрос)
             pdf_url, page_date = parse_source_page()
 
             if not pdf_url:
@@ -696,20 +973,25 @@ def main():
                 pdf_path = download_pdf(pdf_url)
                 slides = make_schedule(pdf_path)
 
+                # Проверяем, изменилось ли расписание
                 for slide in slides:
                     idx = slide["number"] - 1
                     if state["latest"]["slides"][idx].get("hash") != slide["hash"]:
                         schedule_changed = True
 
-                print("Расписание изменилось." if schedule_changed else "Расписание не изменилось.")
+                if schedule_changed:
+                    print("Расписание изменилось.")
+                else:
+                    print("Расписание не изменилось.")
 
-                # Загружаем все 5 слайдов в кэш Telegram
+                # Загружаем все 5 слайдов в кэш Telegram (в высоком JPG)
                 if warmup_cache(state, slides):
                     state_changed = True
 
                 # Рассылаем тем, кому нужно новое расписание
                 broadcast(state, slides, schedule_changed)
 
+                # Сохраняем дату со страницы
                 if page_date:
                     state["latest"]["source_date"] = page_date
 
@@ -729,9 +1011,9 @@ def main():
             reason = f"прошло всего {int(time_since_last_check)}с из требуемых {SOURCE_CHECK_INTERVAL}с"
         print(f"Пропуск скачивания расписания ({reason})")
 
-    # 3. Сохраняем состояние
+    # 4. Сохраняем состояние
     if state_changed:
-        save_state(state, original)
+        save_state(state, state_sha)
     else:
         print("Изменений состояния нет.")
 
