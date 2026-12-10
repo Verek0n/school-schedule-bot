@@ -29,10 +29,12 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
+      # Playwright больше не нужен: PDF скачивается напрямую по ссылке с сайта школы,
+      # поэтому шаги "Cache Playwright Browsers" и "Install Playwright Chromium" удалены.
+
       - name: Run bot
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          WORKER_URL: ${{ secrets.WORKER_URL }}
-          API_SECRET: ${{ secrets.API_SECRET }}
+          STATE_TOKEN: ${{ secrets.STATE_TOKEN }}
         run: |
           python bot.py
