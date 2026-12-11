@@ -27,27 +27,11 @@ STATE_TOKEN = os.environ["STATE_TOKEN"]
 # В чат админа отправляем фото для получения file_id, затем удаляем
 ADMIN_CHAT_ID = 1334717692
 
-# Интервал проверки сайта с расписанием: 2000 секунд ≈ 33 минуты
+# Интервал проверки сайта с расписанием: 1800 секунд = 30 минут
 SOURCE_CHECK_INTERVAL = 2000
 
 # Часовой пояс Москвы (UTC+3)
 MSK_TZ = timezone(timedelta(hours=3))
-
-# Сайт школы проверяем только в этом диапазоне часов по МСК: [START, END)
-ACTIVE_HOURS_START = 12
-ACTIVE_HOURS_END = 22
-
-SLIDES_COUNT = 5
-
-BROWSER_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/124.0.0.0 Safari/537.36"
-)
-
-DATE_RE = re.compile(r'\d{1,2}\.\d{1,2}\.\d{4}')
-ZAMEN_RE = re.compile(r'замен', re.IGNORECASE)
-PDF_LINK_RE = re.compile(r'href=["\']([^"\']+\.pdf(?:\?[^"\']*)?)["\']', re.IGNORECASE)
 
 STATE_REPO = "Verek0n/school-schedule-state"
 WORK = Path("work")
@@ -97,17 +81,26 @@ def telegram(method, data=None, upload=None):
 
     for attempt in range(5):
         try:
+            files = None
             if upload is not None:
                 upload_path = Path(upload)
-                with upload_path.open("rb") as fh:
-                    response = session.post(
-                        url,
-                        data=data or {},
-                        files={"photo": (upload_path.name, fh, "image/jpeg")},
-                        timeout=(10, 30),
+                files = {
+                    "photo": (
+                        upload_path.name,
+                        upload_path.open("rb"),
+                        "image/jpeg",
                     )
-            else:
-                response = session.post(url, data=data or {}, timeout=(10, 30))
+                }
+
+            response = session.post(
+                url,
+                data=data or {},
+                files=files,
+                timeout=(10, 30),
+            )
+
+            if files:
+                files["photo"][1].close()
 
             if response.status_code == 429:
                 try:
@@ -131,14 +124,7 @@ def telegram(method, data=None, upload=None):
 
             return result["result"]
 
-        except requests.HTTPError as e:
-            # 4xx (бот заблокирован, чат не найден и т.п.) повтором не лечится —
-            # сразу отдаём ошибку наверх, не тратя 5 попыток и 4 секунды.
-            status = getattr(e.response, "status_code", None)
-            if attempt == 4 or (status is not None and 400 <= status < 500):
-                raise
-            time.sleep(1)
-        except Exception:
+        except Exception as e:
             if attempt == 4:
                 raise
             time.sleep(1)
@@ -178,16 +164,16 @@ def delete_message(chat_id, message_id):
 # KEYBOARD
 # ============================================================
 
-_CLASSES = list(CLASS_TO_SLIDE.keys())
-CLASS_KEYBOARD = {
-    "keyboard": [_CLASSES[i:i + 5] for i in range(0, len(_CLASSES), 5)],
-    "resize_keyboard": True,
-    "one_time_keyboard": True,  # Клавиатура скроется после одного нажатия
-}
-
-
 def class_keyboard():
-    return CLASS_KEYBOARD
+    classes = list(CLASS_TO_SLIDE.keys())
+    rows = []
+    for i in range(0, len(classes), 5):
+        rows.append(classes[i:i + 5])
+    return {
+        "keyboard": rows,
+        "resize_keyboard": True,
+        "one_time_keyboard": True,  # Клавиатура скроется после одного нажатия
+    }
 
 REMOVE_KEYBOARD = {"remove_keyboard": True}
 
@@ -196,14 +182,6 @@ REMOVE_KEYBOARD = {"remove_keyboard": True}
 # STATE
 # ============================================================
 
-def empty_slide():
-    return {"hash": None, "file_id": None}
-
-
-def new_user():
-    return {"class": None, "sent": None, "want_schedule": False}
-
-
 def default_state():
     return {
         "offset": 0,
@@ -211,7 +189,9 @@ def default_state():
         "users": {},
         "latest": {
             "source_date": None,
-            "slides": [empty_slide() for _ in range(SLIDES_COUNT)],
+            "slides": [
+                {"hash": None, "file_id": None} for _ in range(5)
+            ]
         },
     }
 
@@ -240,9 +220,13 @@ def load_state():
         state.setdefault("users", {})
         state.setdefault("latest", {})
 
-        slides = state["latest"].setdefault("slides", [])
-        while len(slides) < SLIDES_COUNT:
-            slides.append(empty_slide())
+        if "slides" not in state["latest"]:
+            state["latest"]["slides"] = [
+                {"hash": None, "file_id": None} for _ in range(5)
+            ]
+
+        while len(state["latest"]["slides"]) < 5:
+            state["latest"]["slides"].append({"hash": None, "file_id": None})
 
         state["latest"].setdefault("source_date", None)
 
@@ -269,58 +253,6 @@ def save_state(state, sha=None):
     response.raise_for_status()
     print("state.json сохранён.")
     return response.json()["content"]["sha"]
-
-
-# ============================================================
-# TEXTS
-# ============================================================
-
-WELCOME_MSG = (
-    "Добро пожаловать в бота расписания замен школы №9!\n\n"
-    "Что умеет бот:\n"
-    "• присылает расписание замен для вашего класса;\n"
-    "• сам присылает новое расписание, когда школа публикует его на сайте.\n\n"
-    "Сколько ждать ответа:\n"
-    "• Бот работает не постоянно, а проверяет новые сообщения примерно раз в 5 минут. "
-    "Поэтому ответ приходит не мгновенно, а обычно в течение 5 минут. "
-    "Повторно отправлять команду не нужно — бот увидит её при следующей проверке.\n"
-    f"• Сайт школы бот проверяет с {ACTIVE_HOURS_START}:00 до {ACTIVE_HOURS_END}:00 по Москве. "
-    "Новое расписание обычно приходит в течение 40 минут после того, как школа его опубликует.\n"
-    f"• С {ACTIVE_HOURS_END}:00 до {ACTIVE_HOURS_START}:00 сайт не проверяется, "
-    "но последнее загруженное расписание можно получить в любое время командой /schedule.\n"
-    "• Если бот не отвечает больше 10 минут — напишите @Verek0n\n\n"
-    "Команды:\n"
-    "/schedule — получить расписание\n"
-    "/class — сменить класс\n"
-    "/stop — отписаться от рассылки\n\n"
-)
-
-
-def notify_admin_new_user(message, chat_id, selected_class, state):
-    """Сообщает админу, что новый пользователь впервые выбрал класс.
-    Ошибки глушим: они не должны влиять на обработку сообщения пользователя."""
-    try:
-        sender = message.get("from") or {}
-        name = " ".join(
-            part for part in (sender.get("first_name"), sender.get("last_name")) if part
-        ) or "—"
-        username = f"@{sender['username']}" if sender.get("username") else "нет"
-
-        users = state.get("users", {})
-        total = len(users)
-        with_class = sum(1 for u in users.values() if u.get("class"))
-
-        send_message(
-            ADMIN_CHAT_ID,
-            "Новый пользователь выбрал класс\n\n"
-            f"Класс: {selected_class}\n"
-            f"Имя: {name}\n"
-            f"Username: {username}\n"
-            f"ID: {chat_id}\n\n"
-            f"Всего пользователей: {total} (с классом: {with_class})",
-        )
-    except Exception as e:
-        print(f"Не удалось уведомить админа о новом пользователе {chat_id}: {e}")
 
 
 # ============================================================
@@ -413,10 +345,18 @@ def process_commands(state):
                 # /start
                 if text == "/start":
                     if user_key not in state["users"]:
-                        state["users"][user_key] = new_user()
+                        state["users"][user_key] = {
+                            "class": None,
+                            "sent": None,
+                            "want_schedule": False,
+                        }
                         changed = True
 
-                    welcome_msg = WELCOME_MSG
+                    welcome_msg = (
+                        "Добро пожаловать в бота для получения расписания школы №9!\n\n"
+                        "Бот обновляется раз в 5 минут, поэтому возможны небольшие задержки. "
+                        "Если бот не отвечает более 10 минут — напишите @Verek0n\n\n"
+                    )
 
                     current_class = state["users"][user_key].get("class")
                     if current_class:
@@ -454,7 +394,11 @@ def process_commands(state):
                 # /schedule
                 if text == "/schedule":
                     if user_key not in state["users"]:
-                        state["users"][user_key] = new_user()
+                        state["users"][user_key] = {
+                            "class": None,
+                            "sent": None,
+                            "want_schedule": False,
+                        }
                         changed = True
 
                     user = state["users"][user_key]
@@ -490,7 +434,11 @@ def process_commands(state):
                 # КНОПКА ВЫБОРА КЛАССА
                 if text in CLASS_TO_SLIDE:
                     if user_key not in state["users"]:
-                        state["users"][user_key] = new_user()
+                        state["users"][user_key] = {
+                            "class": None,
+                            "sent": None,
+                            "want_schedule": False,
+                        }
 
                     user = state["users"][user_key]
                     old_class = user.get("class")
@@ -500,10 +448,6 @@ def process_commands(state):
                     changed = True
 
                     print(f"Пользователь {chat_id} выбрал класс {text} (было: {old_class})")
-
-                    # Новый пользователь впервые выбрал класс — сообщаем админу
-                    if old_class is None and not is_admin:
-                        notify_admin_new_user(message, chat_id, text, state)
                     continue
 
                 # НЕИЗВЕСТНАЯ КОМАНДА
@@ -537,31 +481,6 @@ def process_commands(state):
 # PARSE SOURCE PAGE (один запрос → PDF-ссылка + дата расписания)
 # ============================================================
 
-def _zamen_contexts(html, radius=200):
-    """
-    Те же фрагменты, что дал бы re.finditer(r'.{0,200}замен.{0,200}', DOTALL),
-    но без посимвольного перебора всей страницы (в разы быстрее на больших HTML).
-    """
-    occ = [m.start() for m in ZAMEN_RE.finditer(html)]
-    n = len(html)
-    pos = 0
-    i = 0
-    while True:
-        while i < len(occ) and occ[i] < pos:
-            i += 1
-        if i >= len(occ):
-            return
-        start = max(pos, occ[i] - radius)
-        # greedy .{0,200}: последнее вхождение «замен», начинающееся в [start, start+radius]
-        j = i
-        while j + 1 < len(occ) and occ[j + 1] <= start + radius:
-            j += 1
-        end = min(n, occ[j] + 5 + radius)
-        yield html[start:end]
-        pos = end
-        i = j + 1
-
-
 def parse_source_page():
     """
     Загружает HTML-страницу школы и одним запросом извлекает:
@@ -574,7 +493,11 @@ def parse_source_page():
     print("Загрузка страницы школы для поиска PDF-ссылки и даты...")
 
     headers = {
-        "User-Agent": BROWSER_UA,
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
 
@@ -583,7 +506,11 @@ def parse_source_page():
     html = response.text
 
     # --- 1. Прямая ссылка на PDF ---
-    pdf_links = PDF_LINK_RE.findall(html)
+    pdf_links = re.findall(
+        r'href=["\']([^"\']+\.pdf(?:\?[^"\']*)?)["\']',
+        html,
+        flags=re.IGNORECASE,
+    )
 
     preferred = None
     for link in pdf_links:
@@ -599,15 +526,15 @@ def parse_source_page():
     schedule_date = None
 
     # Сначала ищем дату в контексте слова «замен» (±200 символов)
-    for ctx in _zamen_contexts(html):
-        ctx_dates = DATE_RE.findall(ctx)
+    for match in re.finditer(r'.{0,200}замен.{0,200}', html, re.IGNORECASE | re.DOTALL):
+        ctx_dates = re.findall(r'\d{1,2}\.\d{1,2}\.\d{4}', match.group())
         if ctx_dates:
             schedule_date = ctx_dates[-1]
             break
 
     # Если не нашли рядом с «замен» — берём последнюю дату на странице
     if not schedule_date:
-        all_dates = DATE_RE.findall(html)
+        all_dates = re.findall(r'\d{1,2}\.\d{1,2}\.\d{4}', html)
         if all_dates:
             schedule_date = all_dates[-1]
 
@@ -632,7 +559,11 @@ def download_pdf(pdf_url):
     url = f"{pdf_url}{sep}{int(time.time())}"
 
     headers = {
-        "User-Agent": BROWSER_UA,
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
         "Accept": "application/pdf,*/*",
         "Referer": SOURCE_PAGE_URL,
     }
@@ -644,7 +575,7 @@ def download_pdf(pdf_url):
             with session.get(url, headers=headers, timeout=(10, 60), stream=True) as response:
                 response.raise_for_status()
                 with target.open("wb") as f:
-                    for chunk in response.iter_content(chunk_size=65536):
+                    for chunk in response.iter_content(chunk_size=8192):
                         if chunk:
                             f.write(chunk)
 
@@ -681,13 +612,13 @@ def make_schedule(pdf_path):
         page_count = len(doc)
         print(f"В PDF найдено страниц: {page_count}")
 
-        if page_count < SLIDES_COUNT:
-            raise RuntimeError(f"Ожидалось минимум {SLIDES_COUNT} страниц, получено {page_count}.")
+        if page_count < 5:
+            raise RuntimeError(f"Ожидалось минимум 5 страниц, получено {page_count}.")
 
         # 300 DPI обеспечивает отличную читаемость шрифтов
         matrix = pymupdf.Matrix(300 / 72, 300 / 72)
 
-        for slide_number in range(1, SLIDES_COUNT + 1):
+        for slide_number in range(1, 6):
             page = doc[slide_number - 1]
             pix = page.get_pixmap(
                 matrix=matrix,
@@ -863,21 +794,24 @@ def broadcast(state, slides, schedule_changed):
                 caption = f"Расписание «{selected_class}»"
 
             # При любой отправке расписания прячем кнопки
-            result = send_slide(
-                chat_id,
-                slide_number,
-                current_slide["path"],
-                file_id=cached_file_id,
-                caption=caption,
-                keyboard=REMOVE_KEYBOARD,
-            )
-
-            # Если кэша не было (warmup не удался) — запоминаем file_id
-            # из этой отправки, чтобы не загружать файл заново каждому пользователю
-            if not cached_file_id and result and result.get("photo"):
-                cache = state["latest"]["slides"][index]
-                cache["file_id"] = result["photo"][-1]["file_id"]
-                cache["hash"] = current_hash
+            if cached_file_id:
+                send_slide(
+                    chat_id,
+                    slide_number,
+                    current_slide["path"],
+                    file_id=cached_file_id,
+                    caption=caption,
+                    keyboard=REMOVE_KEYBOARD,
+                )
+            else:
+                send_slide(
+                    chat_id,
+                    slide_number,
+                    current_slide["path"],
+                    file_id=None,
+                    caption=caption,
+                    keyboard=REMOVE_KEYBOARD,
+                )
 
             user["sent"] = current_hash
             user["want_schedule"] = False
@@ -938,12 +872,12 @@ def main():
 
     # Вычисляем текущее московское время (UTC+3)
     msk_now = datetime.now(MSK_TZ)
-    # Проверяем диапазон активных часов (по умолчанию 12:00–22:00 МСК)
-    is_active_hours = (ACTIVE_HOURS_START <= msk_now.hour < ACTIVE_HOURS_END)
+    # Проверяем диапазон: строго от 12:00 до 00:00 (час >= 12)
+    is_active_hours = (12 <= msk_now.hour < 22)
 
     # СТРОГИЕ ПРАВИЛА:
-    # Скачивание происходит ТОЛЬКО в активные часы И:
-    # либо прошло SOURCE_CHECK_INTERVAL секунд, либо слайда вообще нет в кэше.
+    # Скачивание происходит ТОЛЬКО в активные часы (12:00 - 00:00 МСК) И:
+    # либо прошло 30 минут (1800 сек), либо слайда вообще нет в кэше.
     should_fetch_source = is_active_hours and (
         time_since_last_check >= SOURCE_CHECK_INTERVAL or needs_source
     )
@@ -1003,10 +937,7 @@ def main():
             print("Старое расписание сохранено.")
     else:
         if not is_active_hours:
-            reason = (
-                f"не входит в диапазон {ACTIVE_HOURS_START}:00-{ACTIVE_HOURS_END}:00 МСК "
-                f"({msk_now.strftime('%H:%M')})"
-            )
+            reason = f"не входит в диапазон 12:00-00:00 МСК ({msk_now.strftime('%H:%M')})"
         else:
             reason = f"прошло всего {int(time_since_last_check)}с из требуемых {SOURCE_CHECK_INTERVAL}с"
         print(f"Пропуск скачивания расписания ({reason})")
